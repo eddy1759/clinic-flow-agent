@@ -12,8 +12,13 @@ async function bootstrap() {
 
   app.useWebSocketAdapter(new IoAdapter(app));
 
+  const corsEnv = process.env.CORS_ORIGIN?.trim();
+  const origin = corsEnv
+    ? corsEnv.split(',').map((s) => s.trim())
+    : true;
+
   app.enableCors({
-    origin: true,
+    origin,
     credentials: true,
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE',
   });
@@ -28,10 +33,12 @@ async function bootstrap() {
     }),
   );
 
-  // swagger Documentation Setup
+  // Swagger Documentation Setup
   const config = new DocumentBuilder()
-    .setTitle('Clinic AI Agent API')
-    .setDescription('HIPAA-compliant conversational scheduling agent')
+    .setTitle('Clinic Flow Agent API')
+    .setDescription(
+      'Conversational clinic appointment scheduling and voice assistant API',
+    )
     .setVersion('1.0')
     .addTag('Messaging')
     .addTag('Voice')

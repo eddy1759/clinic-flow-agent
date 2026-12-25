@@ -12,8 +12,12 @@ import { Server, Socket } from 'socket.io';
 import { AgentService } from 'src/agent/agent.service';
 import { VoiceService } from 'src/voice/voice.service';
 
+const corsOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim())
+  : '*';
+
 @WebSocketGateway({
-  cors: { origin: '*' },
+  cors: { origin: corsOrigins },
   namespace: 'events',
 })
 export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -21,6 +25,9 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   server: Server;
 
   private readonly logger = new Logger(ChatGateway.name);
+  private readonly rateWindowMs = 60_000;
+  private readonly maxEventsPerWindow = 20;
+  private readonly clientRequests = new Map<string, number[]>();
 
   constructor(
     private readonly agentService: AgentService,
@@ -28,26 +35,48 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {}
 
   handleConnection(client: Socket) {
-    this.logger.log(`Client Connected: ${client.id}`);
+    this.logger.log(`Client connected: ${client.id}`);
   }
 
   handleDisconnect(client: Socket) {
-    this.logger.log(`Client Disconnected: ${client.id}`);
+    this.clientRequests.delete(client.id);
+    this.logger.log(`Client disconnected: ${client.id}`);
   }
 
   @SubscribeMessage('user_text')
   async handleText(
-    @MessageBody() payload: { userId: string; text: string },
+    @MessageBody() payload: { userId?: string; text?: string },
     @ConnectedSocket() client: Socket,
   ) {
-    this.logger.log(`📝 Text from ${payload.userId}: "${payload.text}"`);
+    if (!this.allowRequest(client.id)) {
+      client.emit('error_message', {
+        message: 'Too many messages. Please wait a moment and try again.',
+      });
+      return;
+    }
+
+    const userId = payload?.userId?.trim();
+    const text = payload?.text?.trim();
+
+    if (!userId || userId.length > 128 || !text || text.length > 1000) {
+      client.emit('error_message', {
+        message: 'Invalid message payload.',
+      });
+      return;
+    }
+
+    this.logger.log({
+      event: 'WS_TEXT_RECEIVED',
+      clientId: client.id,
+      charCount: text.length,
+    });
 
     client.emit('bot_status', { status: 'thinking' });
 
     try {
       const responseText = await this.agentService.handleMessage(
-        payload.userId,
-        payload.text,
+        userId,
+        text,
         'WEB',
       );
 
@@ -65,17 +94,31 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   @SubscribeMessage('user_voice')
   async handleVoice(
-    @MessageBody() payload: { userId: string; audio: Buffer },
+    @MessageBody() payload: { userId?: string; audio?: Buffer },
     @ConnectedSocket() client: Socket,
   ) {
-    this.logger.log(`🎤 Voice received from ${payload.userId}`);
+    if (!this.allowRequest(client.id)) {
+      client.emit('error_message', {
+        message: 'Too many voice requests. Please wait a moment.',
+      });
+      return;
+    }
+
+    const userId = payload?.userId?.trim();
+    if (!userId || userId.length > 128) {
+      client.emit('error_message', { message: 'Invalid session ID.' });
+      return;
+    }
+
+    this.logger.log({
+      event: 'WS_VOICE_RECEIVED',
+      clientId: client.id,
+    });
     client.emit('bot_status', { status: 'transcribing' });
 
     try {
       if (!payload.audio || (payload.audio as any).length < 1000) {
-        this.logger.warn(
-          `Empty or too short audio payload from ${payload.userId}`,
-        );
+        this.logger.warn(`Ignored short voice payload from ${client.id}`);
         client.emit('bot_status', { status: 'idle' });
         return;
       }
@@ -84,21 +127,24 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         Buffer.from(payload.audio),
       );
 
-      const isHallucination = this.checkHallucination(transcript);
-      if (isHallucination) {
+      if (this.checkHallucination(transcript)) {
         client.emit('bot_status', { status: 'idle' });
         return;
       }
 
-      this.logger.log(`   Transcript: "${transcript}"`);
+      this.logger.log({
+        event: 'WS_VOICE_TRANSCRIBED',
+        clientId: client.id,
+        charCount: transcript.length,
+      });
 
       client.emit('user_transcript', { text: transcript });
       client.emit('bot_status', { status: 'thinking' });
 
       const responseText = await this.agentService.handleMessage(
-        payload.userId,
+        userId,
         transcript,
-        'VOICE', // Channel
+        'VOICE',
       );
 
       client.emit('bot_status', { status: 'speaking' });
@@ -116,10 +162,28 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
   }
 
+  private allowRequest(clientId: string): boolean {
+    const now = Date.now();
+    const recent = (this.clientRequests.get(clientId) || []).filter(
+      (ts) => now - ts < this.rateWindowMs,
+    );
+    if (recent.length >= this.maxEventsPerWindow) {
+      this.clientRequests.set(clientId, recent);
+      return false;
+    }
+    recent.push(now);
+    this.clientRequests.set(clientId, recent);
+    return true;
+  }
+
   private handleError(client: Socket, error: any) {
-    this.logger.error(error);
+    this.logger.error({
+      event: 'WS_HANDLER_ERROR',
+      clientId: client.id,
+      error: error?.message || 'Unknown error',
+    });
     client.emit('error_message', {
-      message: error.message || 'Something went wrong processing your request.',
+      message: 'Something went wrong processing your request.',
     });
   }
 
@@ -133,7 +197,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     ];
 
     if (badPhrases.some((p) => lower.includes(p)) || lower.length < 2) {
-      this.logger.warn(`Ignored Hallucination: "${text}"`);
+      this.logger.warn(`Ignored Whisper hallucination on ${text.length} chars`);
       return true;
     }
     return false;

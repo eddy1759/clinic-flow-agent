@@ -1,23 +1,29 @@
-import { Injectable, InternalServerErrorException } from '@nestjs/common';
+import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 
 @Injectable()
 export class SecurityService {
+  private readonly logger = new Logger(SecurityService.name);
   private readonly key: Buffer;
   private readonly ALGORITHM = 'aes-256-gcm';
   private readonly IV_LENGTH = 16;
-  private readonly SALT = 'c39f303aa3a4b27ec2540d4dfdffdc07';
   private readonly AUTH_TAG_LENGTH = 16;
 
   constructor(private config: ConfigService) {
-    const secret = this.config.getOrThrow<string>('ENCRYTPION_SECRET_KEY');
+    const secret =
+      this.config.get<string>('ENCRYPTION_SECRET_KEY') ||
+      this.config.get<string>('ENCRYTPION_SECRET_KEY');
 
-    if (secret.length !== 32) {
-      throw new Error('Encryption_KEY must be 32 characters');
+    if (!secret || secret.length !== 32) {
+      throw new Error('ENCRYPTION_SECRET_KEY must be 32 characters');
     }
 
-    this.key = crypto.scryptSync(secret, this.SALT, 32);
+    const salt =
+      this.config.get<string>('ENCRYPTION_SALT') ||
+      'c39f303aa3a4b27ec2540d4dfdffdc07';
+
+    this.key = crypto.scryptSync(secret, salt, 32);
   }
 
   encrypt(text: string): string {
@@ -36,8 +42,8 @@ export class SecurityService {
 
       const authTag = cipher.getAuthTag();
       return Buffer.concat([iv, authTag, encrypted]).toString('hex');
-    } catch (error) {
-      console.log(error);
+    } catch {
+      this.logger.error('Encryption failed');
       throw new InternalServerErrorException('Failed to encrypt data.');
     }
   }
@@ -67,8 +73,8 @@ export class SecurityService {
       ]);
 
       return decrypted.toString('utf8');
-    } catch (error) {
-      console.log(error);
+    } catch {
+      this.logger.error('Decryption failed');
       throw new InternalServerErrorException('Failed to decrypt data.');
     }
   }

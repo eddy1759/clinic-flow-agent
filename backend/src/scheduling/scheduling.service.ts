@@ -3,21 +3,20 @@ import {
   Logger,
   BadRequestException,
   ConflictException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'crypto';
 import { ConfigService } from '@nestjs/config';
-import { PrismaService } from 'src/common/prisma/prisma.service';
-import { EmailService } from 'src/common/email/email.service';
-import { google, calendar_v3 } from 'googleapis';
+import { PrismaService } from '../common/prisma/prisma.service';
+import { EmailService } from '../common/email/email.service';
+import { ClinicConfigService } from '../config/clinic.config';
 import {
-  addMinutes,
-  startOfDay,
-  endOfDay,
-  isBefore,
-  format,
-  parseISO,
-  areIntervalsOverlapping,
-} from 'date-fns';
+  formatInClinicTimeZone,
+  getClinicDayBounds,
+  makeClinicDateTime,
+} from '../common/time/clinic-time';
+import { google, calendar_v3 } from 'googleapis';
+import { addMinutes, isBefore, areIntervalsOverlapping } from 'date-fns';
 
 export enum AppointmentStatus {
   SCHEDULED = 'SCHEDULED',
@@ -31,7 +30,7 @@ export interface CreateAppointmentData {
   patientName: string;
   patientEmail: string;
   patientPhone: string;
-  providerId: string;
+  providerId?: string;
   startTime: Date;
   serviceType: string;
   idempotencyKey?: string;
@@ -39,126 +38,140 @@ export interface CreateAppointmentData {
 
 @Injectable()
 export class SchedulingService {
-  private calendar: calendar_v3.Calendar;
-  private calendarId: string;
+  private calendar: calendar_v3.Calendar | null = null;
+  private calendarId = '';
+  private gcalEnabled = false;
   private readonly logger = new Logger(SchedulingService.name);
-
-  private readonly CLINIC_OPEN_HOUR = 9;
-  private readonly CLINIC_CLOSE_HOUR = 17;
-  private readonly SLOT_DURATION_MIN = 30;
-
-  private readonly SERVICE_DURATIONS: Record<string, number> = {
-    'General Consultation': 15,
-    'Dental Cleaning': 30,
-    Surgery: 60,
-    'Root Canal': 90,
-    'Follow Up': 30,
-  };
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly emailService: EmailService,
+    private readonly clinicConfig: ClinicConfigService,
   ) {
-    this.initGoogleCalender();
+    this.initGoogleCalendar();
   }
 
-  private initGoogleCalender() {
+  private initGoogleCalendar() {
+    const clientEmail = this.config.get<string>('GOOGLE_CLIENT_EMAIL')?.trim();
+    const privateKey = this.config
+      .get<string>('GOOGLE_PRIVATE_KEY')
+      ?.replace(/\\n/g, '\n')
+      .trim();
+    const calendarId = this.config.get<string>('CLINIC_CALENDAR_ID')?.trim();
+
+    if (!clientEmail || !privateKey || !calendarId) {
+      this.gcalEnabled = false;
+      this.logger.warn(
+        'Google Calendar credentials not configured; running in database-only scheduling mode.',
+      );
+      return;
+    }
+
     try {
       const auth = new google.auth.JWT({
-        email: this.config.get<string>('GOOGLE_CLIENT_EMAIL'),
-        key: (this.config.get<string>('GOOGLE_PRIVATE_KEY') || '').replace(
-          /\\n/g,
-          '\n',
-        ),
+        email: clientEmail,
+        key: privateKey,
         scopes: ['https://www.googleapis.com/auth/calendar'],
       });
       this.calendar = google.calendar({ version: 'v3', auth });
-      this.calendarId = this.config.get<string>('CLINIC_CALENDAR_ID');
+      this.calendarId = calendarId;
+      this.gcalEnabled = true;
       this.logger.log({
         event: 'GCAL_INITIALIZED',
         calendarId: this.calendarId,
       });
     } catch (error) {
+      this.gcalEnabled = false;
       this.logger.error({
         event: 'GCAL_INIT_FAILED',
-        error: error.message,
+        error: (error as Error).message,
       });
     }
   }
 
   async getAvailability(
     dateStr: string,
-    providerId: string = 'default',
+    providerId: string = this.clinicConfig.defaultProviderId,
+    serviceType?: string,
   ): Promise<string[]> {
     const startTime = Date.now();
+    const tz = this.clinicConfig.timezone;
 
     this.logger.log({
       event: 'AVAILABILITY_CHECK_START',
       providerId,
       date: dateStr,
+      serviceType: serviceType || 'default',
     });
 
+    let dayBounds: { start: Date; end: Date; dayOfWeek: number };
     try {
-      const targetDate = parseISO(dateStr);
+      dayBounds = getClinicDayBounds(dateStr, tz);
+    } catch {
+      this.logger.warn({ event: 'INVALID_DATE', dateStr });
+      return [];
+    }
 
-      if (isNaN(targetDate.getTime())) {
-        this.logger.warn({
-          event: 'INVALID_DATE',
-          dateStr,
-        });
-        return [];
-      }
-
-      const dayStart = startOfDay(targetDate);
-      const dayEnd = endOfDay(targetDate);
-
-      // Fetch busy slots from Google Calendar
-      const gCalBusySlots = await this.fetchBusySlots(dayStart, dayEnd);
-
-      // Fetch busy slots from internal DB
-      const dbBusySlots = await this.prisma.appointment.findMany({
-        where: {
-          providerId,
-          status: {
-            in: [AppointmentStatus.CONFIRMED, AppointmentStatus.SCHEDULED],
-          },
-          startTime: { gte: dayStart, lt: dayEnd },
-        },
-        select: { startTime: true, endTime: true },
+    if (this.clinicConfig.closedDays.includes(dayBounds.dayOfWeek)) {
+      this.logger.log({
+        event: 'AVAILABILITY_CLOSED_DAY',
+        date: dateStr,
+        dayOfWeek: dayBounds.dayOfWeek,
       });
+      return [];
+    }
 
-      const allBusySlots = [
-        ...gCalBusySlots,
-        ...dbBusySlots.map((appt) => ({
-          start: appt.startTime,
-          end: appt.endTime,
-        })),
-      ];
+    const requiredDuration = serviceType
+      ? this.getDuration(serviceType)
+      : this.clinicConfig.slotStepMinutes;
 
-      // Generate available slots
-      const availableSlots: string[] = [];
-      let currentSlot = new Date(targetDate);
-      currentSlot.setHours(this.CLINIC_OPEN_HOUR, 0, 0, 0);
+    const gCalBusySlots = this.gcalEnabled
+      ? await this.fetchBusySlots(dayBounds.start, dayBounds.end)
+      : [];
 
-      const clinicClose = new Date(targetDate);
-      clinicClose.setHours(this.CLINIC_CLOSE_HOUR, 0, 0, 0);
+    const dbBusySlots = await this.prisma.appointment.findMany({
+      where: {
+        providerId,
+        status: {
+          in: [AppointmentStatus.CONFIRMED, AppointmentStatus.SCHEDULED],
+        },
+        startTime: { lt: dayBounds.end },
+        endTime: { gt: dayBounds.start },
+      },
+      select: { startTime: true, endTime: true },
+    });
 
-      const now = new Date();
+    const allBusySlots = [
+      ...gCalBusySlots,
+      ...dbBusySlots.map((appt) => ({
+        start: appt.startTime,
+        end: appt.endTime,
+      })),
+    ];
 
-      // Loop through potential slots
-      while (
-        isBefore(addMinutes(currentSlot, this.SLOT_DURATION_MIN), clinicClose)
-      ) {
-        const slotEnd = addMinutes(currentSlot, this.SLOT_DURATION_MIN);
+    const availableSlots: string[] = [];
+    let currentSlot = makeClinicDateTime(
+      dateStr,
+      this.clinicConfig.openHour,
+      0,
+      tz,
+    );
+    const clinicClose = makeClinicDateTime(
+      dateStr,
+      this.clinicConfig.closeHour,
+      0,
+      tz,
+    );
+    const now = new Date();
 
-        // Cannot be in the past
-        if (isBefore(currentSlot, now)) {
-          currentSlot = addMinutes(currentSlot, this.SLOT_DURATION_MIN);
-          continue;
-        }
+    while (
+      addMinutes(currentSlot, requiredDuration).getTime() <=
+      clinicClose.getTime()
+    ) {
+      const slotEnd = addMinutes(currentSlot, requiredDuration);
 
-        // Check overlap with ALL Busy Events (GCal + DB)
+      if (!isBefore(currentSlot, now)) {
         const isBusy = allBusySlots.some((busy) =>
           areIntervalsOverlapping(
             { start: currentSlot, end: slotEnd },
@@ -167,167 +180,184 @@ export class SchedulingService {
         );
 
         if (!isBusy) {
-          availableSlots.push(format(currentSlot, "yyyy-MM-dd'T'HH:mm:ssXXX"));
+          availableSlots.push(formatInClinicTimeZone(currentSlot, tz).isoWithOffset);
         }
-
-        currentSlot = addMinutes(currentSlot, this.SLOT_DURATION_MIN);
       }
 
-      this.logger.log({
-        event: 'AVAILABILITY_CHECK_COMPLETE',
-        date: dateStr,
-        slotsFound: availableSlots.length,
-        duration_ms: Date.now() - startTime,
-      });
-
-      return availableSlots;
-    } catch (error) {
-      this.logger.error({
-        event: 'AVAILABILITY_CHECK_FAILED',
-        date: dateStr,
-        error: error.message,
-        duration_ms: Date.now() - startTime,
-      });
-      return [];
+      currentSlot = addMinutes(currentSlot, this.clinicConfig.slotStepMinutes);
     }
+
+    this.logger.log({
+      event: 'AVAILABILITY_CHECK_COMPLETE',
+      date: dateStr,
+      slotsFound: availableSlots.length,
+      duration_ms: Date.now() - startTime,
+    });
+
+    return availableSlots;
   }
 
   async createAppointment(data: CreateAppointmentData) {
-    const startTime = Date.now();
+    const startTimeMs = Date.now();
+    const tz = this.clinicConfig.timezone;
+    const providerId = data.providerId || this.clinicConfig.defaultProviderId;
     const duration = this.getDuration(data.serviceType);
     const endTime = addMinutes(data.startTime, duration);
-
-    const finalIdempotencyKey = data.idempotencyKey || uuidv4();
+    const finalIdempotencyKey = data.idempotencyKey || randomUUID();
 
     this.logger.log({
       event: 'BOOKING_ATTEMPT',
       patientId: data.patientId,
       requestedTime: data.startTime.toISOString(),
       service: data.serviceType,
+      providerId,
     });
 
-    try {
+    if (data.idempotencyKey) {
+      const existing = await this.prisma.appointment.findFirst({
+        where: {
+          idempotencyKey: data.idempotencyKey,
+          status: { not: AppointmentStatus.CANCELLED },
+        },
+      });
+      if (existing) {
+        this.logger.log({
+          event: 'BOOKING_IDEMPOTENT_RETURN',
+          appointmentId: existing.id,
+        });
+        return existing;
+      }
+    }
+
+    if (isBefore(data.startTime, new Date())) {
+      throw new ConflictException('Cannot book an appointment in the past.');
+    }
+
+    const { dateStr } = formatInClinicTimeZone(data.startTime, tz);
+    const { dayOfWeek } = getClinicDayBounds(dateStr, tz);
+
+    if (this.clinicConfig.closedDays.includes(dayOfWeek)) {
+      throw new ConflictException('The clinic is closed on that day.');
+    }
+
+    const clinicOpen = makeClinicDateTime(
+      dateStr,
+      this.clinicConfig.openHour,
+      0,
+      tz,
+    );
+    const clinicClose = makeClinicDateTime(
+      dateStr,
+      this.clinicConfig.closeHour,
+      0,
+      tz,
+    );
+
+    if (
+      data.startTime.getTime() < clinicOpen.getTime() ||
+      endTime.getTime() > clinicClose.getTime()
+    ) {
+      throw new ConflictException(
+        `Requested time (${duration} min) falls outside clinic hours (${this.clinicConfig.formatHourLabel(this.clinicConfig.openHour)} - ${this.clinicConfig.formatHourLabel(this.clinicConfig.closeHour)}).`,
+      );
+    }
+
+    if (this.gcalEnabled) {
       const hasGCalConflict = await this.checkGoogleCalendarConflict(
         data.startTime,
         endTime,
       );
-
       if (hasGCalConflict) {
         this.logger.warn({
           event: 'BOOKING_BLOCKED_GCAL_CONFLICT',
           patientId: data.patientId,
           time: data.startTime.toISOString(),
         });
-
         throw new ConflictException(
           'This time slot is already booked in the calendar. Please choose a different time.',
         );
       }
+    }
 
-      const availableSlots = await this.getAvailability(
-        format(data.startTime, 'yyyy-MM-dd'),
-        data.providerId,
-      );
+    const appointment = await this.prisma.$transaction(
+      async (tx) => {
+        const existing = await tx.appointment.findFirst({
+          where: {
+            idempotencyKey: finalIdempotencyKey,
+            status: { not: AppointmentStatus.CANCELLED },
+          },
+        });
+        if (existing) {
+          return existing;
+        }
 
-      const requestedSlot = format(data.startTime, "yyyy-MM-dd'T'HH:mm:ssXXX");
-
-      if (!availableSlots.includes(requestedSlot)) {
-        this.logger.warn({
-          event: 'BOOKING_BLOCKED_SLOT_UNAVAILABLE',
-          patientId: data.patientId,
-          time: data.startTime.toISOString(),
+        const conflict = await tx.appointment.findFirst({
+          where: {
+            providerId,
+            status: {
+              in: [AppointmentStatus.CONFIRMED, AppointmentStatus.SCHEDULED],
+            },
+            AND: [
+              { startTime: { lt: endTime } },
+              { endTime: { gt: data.startTime } },
+            ],
+          },
         });
 
-        throw new ConflictException(
-          'This slot was just booked by another patient. Please choose a different time.',
-        );
-      }
+        if (conflict) {
+          throw new ConflictException('Slot taken (DB Conflict)');
+        }
 
-      const appointment = await this.prisma.$transaction(
-        async (tx) => {
-          // prevent duplicate bookings from retries
-          if (finalIdempotencyKey) {
-            const existing = await tx.appointment.findFirst({
-              where: {
-                idempotencyKey: finalIdempotencyKey,
-                status: { not: AppointmentStatus.CANCELLED },
-              },
-            });
+        const newAppointment = await tx.appointment.create({
+          data: {
+            patient: { connect: { id: data.patientId } },
+            providerId,
+            startTime: data.startTime,
+            endTime,
+            serviceType: data.serviceType,
+            status: AppointmentStatus.CONFIRMED,
+            idempotencyKey: finalIdempotencyKey,
+            googleEventId: null,
+          },
+        });
 
-            if (existing) {
-              this.logger.log({
-                event: 'BOOKING_IDEMPOTENT_RETURN',
-                appointmentId: existing.id,
-              });
-              return existing;
-            }
-          }
-
-          // Race Condition Protection
-          const conflict = await tx.appointment.findFirst({
-            where: {
-              status: {
-                in: [AppointmentStatus.CONFIRMED, AppointmentStatus.SCHEDULED],
-              },
-              AND: [
-                { startTime: { lt: endTime } },
-                { endTime: { gt: data.startTime } },
-              ],
+        await tx.auditLog.create({
+          data: {
+            action: 'CREATE_APPT',
+            patient: { connect: { id: data.patientId } },
+            metadata: {
+              appointmentId: newAppointment.id,
+              time: data.startTime.toISOString(),
+              service: data.serviceType,
+              durationMinutes: duration,
             },
-          });
+          },
+        });
 
-          if (conflict) {
-            throw new ConflictException('Slot taken (DB Conflict)');
-          }
+        return newAppointment;
+      },
+      {
+        isolationLevel: 'Serializable',
+        timeout: 10000,
+      },
+    );
 
-          const newAppointment = await tx.appointment.create({
-            data: {
-              patient: { connect: { id: data.patientId } },
-              providerId: data.providerId,
-              startTime: data.startTime,
-              endTime: endTime,
-              serviceType: data.serviceType,
-              status: AppointmentStatus.CONFIRMED,
-              idempotencyKey: finalIdempotencyKey,
-              googleEventId: null, // Will be updated after GCal creation
-            },
-          });
+    let googleEventId: string | null = null;
 
-          await tx.auditLog.create({
-            data: {
-              action: 'CREATE_APPT',
-              patient: { connect: { id: data.patientId } },
-              metadata: {
-                appointmentId: newAppointment.id,
-                time: data.startTime.toISOString(),
-                service: data.serviceType,
-              },
-            },
-          });
-
-          return newAppointment;
-        },
-        {
-          isolationLevel: 'Serializable', // Strongest isolation level
-          timeout: 10000, // 10 seconds max
-        },
-      );
-
-      let googleEventId: string | null = null;
-
+    if (this.gcalEnabled && this.calendar) {
       try {
         const gCalRes = await this.calendar.events.insert({
           calendarId: this.calendarId,
           sendUpdates: 'none',
           requestBody: {
             summary: `${data.serviceType} - ${data.patientName}`,
-            description: `
-              Patient: ${data.patientName}
-              Email: ${data.patientEmail}
-              Phone: ${data.patientPhone}
-              Service: ${data.serviceType}
-            `.trim(),
-            location: 'City Health Clinic, Main Office',
+            description: [
+              `Patient: ${data.patientName}`,
+              `Email: ${data.patientEmail}`,
+              `Phone: ${data.patientPhone}`,
+              `Service: ${data.serviceType} (${duration} min)`,
+            ].join('\n'),
+            location: this.clinicConfig.address,
             start: { dateTime: data.startTime.toISOString() },
             end: { dateTime: endTime.toISOString() },
           },
@@ -335,7 +365,6 @@ export class SchedulingService {
 
         googleEventId = gCalRes.data.id || null;
 
-        // Update appointment with Google Event ID
         await this.prisma.appointment.update({
           where: { id: appointment.id },
           data: { googleEventId },
@@ -344,60 +373,58 @@ export class SchedulingService {
         this.logger.error({
           event: 'GCAL_EVENT_CREATE_FAILED',
           appointmentId: appointment.id,
-          error: error.message,
+          error: (error as Error).message,
         });
-      }
-
-      if (data.patientEmail) {
-        const timeStr = data.startTime.toLocaleTimeString('en-US', {
-          hour: 'numeric',
-          minute: '2-digit',
-          hour12: true,
-        });
-
         this.emailService
-          .sendAppointmentConfirmation(
-            data.patientEmail,
-            data.patientName,
-            data.startTime,
-            timeStr,
-            data.serviceType,
-          )
-          .catch((err) => {
-            this.logger.error({
-              event: 'EMAIL_SEND_FAILED',
-              appointmentId: appointment.id,
-              error: err.message,
-            });
-          });
+          .sendStaffHandoff({
+            patientId: data.patientId,
+            patientName: data.patientName,
+            patientEmail: data.patientEmail,
+            patientPhone: data.patientPhone,
+            reason: 'Google Calendar Sync Failed After Booking',
+            summary: `Booking ${appointment.id} confirmed in DB for ${data.serviceType} on ${data.startTime.toISOString()}, but Google Calendar insert failed: ${(error as Error).message}`,
+          })
+          .catch(() => undefined);
       }
-
-      this.logger.log({
-        event: 'BOOKING_SUCCESS',
-        appointmentId: appointment.id,
-        patientId: data.patientId,
-        time: data.startTime.toISOString(),
-        service: data.serviceType,
-        googleEventId,
-        duration_ms: Date.now() - startTime,
-      });
-
-      return appointment;
-    } catch (error) {
-      this.logger.error({
-        event: 'BOOKING_FAILED',
-        patientId: data.patientId,
-        time: data.startTime.toISOString(),
-        error: error.message,
-        duration_ms: Date.now() - startTime,
-      });
-
-      // Re-throw to be handled by agent
-      throw error;
     }
+
+    if (data.patientEmail) {
+      const { timeStr } = formatInClinicTimeZone(data.startTime, tz);
+      this.emailService
+        .sendAppointmentConfirmation(
+          data.patientEmail,
+          data.patientName,
+          data.startTime,
+          timeStr,
+          data.serviceType,
+          duration,
+        )
+        .catch((err) => {
+          this.logger.error({
+            event: 'EMAIL_SEND_FAILED',
+            appointmentId: appointment.id,
+            error: (err as Error).message,
+          });
+        });
+    }
+
+    this.logger.log({
+      event: 'BOOKING_SUCCESS',
+      appointmentId: appointment.id,
+      patientId: data.patientId,
+      time: data.startTime.toISOString(),
+      service: data.serviceType,
+      googleEventId,
+      duration_ms: Date.now() - startTimeMs,
+    });
+
+    return appointment;
   }
 
-  async cancelAppointment(appointmentId: string) {
+  async cancelAppointment(
+    appointmentId: string,
+    notifyPatient?: { email?: string; name?: string },
+  ) {
     const startTime = Date.now();
 
     this.logger.log({
@@ -422,8 +449,7 @@ export class SchedulingService {
         return appt;
       }
 
-      // Delete from Google Calendar
-      if (appt.googleEventId) {
+      if (this.gcalEnabled && this.calendar && appt.googleEventId) {
         try {
           await this.calendar.events.delete({
             calendarId: this.calendarId,
@@ -434,12 +460,11 @@ export class SchedulingService {
             event: 'GCAL_DELETE_FAILED',
             appointmentId,
             googleEventId: appt.googleEventId,
-            error: error.message,
+            error: (error as Error).message,
           });
         }
       }
 
-      // Update database
       const updated = await this.prisma.$transaction(async (tx) => {
         const cancelled = await tx.appointment.update({
           where: { id: appointmentId },
@@ -460,6 +485,17 @@ export class SchedulingService {
         return cancelled;
       });
 
+      if (notifyPatient?.email) {
+        this.emailService
+          .sendAppointmentCancellation(
+            notifyPatient.email,
+            notifyPatient.name || 'Valued Patient',
+            appt.startTime,
+            appt.serviceType,
+          )
+          .catch(() => undefined);
+      }
+
       this.logger.log({
         event: 'CANCEL_SUCCESS',
         appointmentId,
@@ -471,7 +507,7 @@ export class SchedulingService {
       this.logger.error({
         event: 'CANCEL_FAILED',
         appointmentId,
-        error: error.message,
+        error: (error as Error).message,
         duration_ms: Date.now() - startTime,
       });
       throw error;
@@ -479,6 +515,11 @@ export class SchedulingService {
   }
 
   private async fetchBusySlots(start: Date, end: Date) {
+    if (!this.calendar) {
+      return [];
+    }
+
+    let timeoutHandle: NodeJS.Timeout | undefined;
     try {
       const res = await Promise.race([
         this.calendar.events.list({
@@ -487,21 +528,30 @@ export class SchedulingService {
           timeMax: end.toISOString(),
           singleEvents: true,
         }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('GCal API Timeout')), 5000),
-        ),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(
+            () => reject(new Error('GCal API Timeout')),
+            5000,
+          );
+        }),
       ]);
 
-      return (res.data.items || []).map((item) => ({
-        start: new Date(item.start?.dateTime || item.start?.date || start),
-        end: new Date(item.end?.dateTime || item.end?.date || end),
-      }));
+      return (res.data.items || [])
+        .filter((item) => item.status !== 'cancelled')
+        .map((item) => ({
+          start: new Date(item.start?.dateTime || item.start?.date || start),
+          end: new Date(item.end?.dateTime || item.end?.date || end),
+        }));
     } catch (error) {
       this.logger.error({
         event: 'GCAL_FETCH_FAILED',
-        error: error.message,
+        error: (error as Error).message,
       });
-      return [];
+      throw new ServiceUnavailableException(
+        'Calendar service is temporarily unavailable. Please try again or request a staff callback.',
+      );
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
     }
   }
 
@@ -509,35 +559,27 @@ export class SchedulingService {
     start: Date,
     end: Date,
   ): Promise<boolean> {
-    try {
-      const events = await this.fetchBusySlots(start, end);
+    const events = await this.fetchBusySlots(start, end);
 
-      const hasConflict = events.some((event) =>
-        areIntervalsOverlapping(
-          { start, end },
-          { start: event.start, end: event.end },
-        ),
-      );
+    const hasConflict = events.some((event) =>
+      areIntervalsOverlapping(
+        { start, end },
+        { start: event.start, end: event.end },
+      ),
+    );
 
-      if (hasConflict) {
-        this.logger.warn({
-          event: 'GCAL_CONFLICT_DETECTED',
-          start: start.toISOString(),
-          end: end.toISOString(),
-        });
-      }
-
-      return hasConflict;
-    } catch (error) {
-      this.logger.error({
-        event: 'GCAL_CONFLICT_CHECK_FAILED',
-        error: error.message,
+    if (hasConflict) {
+      this.logger.warn({
+        event: 'GCAL_CONFLICT_DETECTED',
+        start: start.toISOString(),
+        end: end.toISOString(),
       });
-      return false;
     }
+
+    return hasConflict;
   }
 
-  private getDuration(serviceType: string): number {
-    return this.SERVICE_DURATIONS[serviceType] || 30; // Default 30 min
+  getDuration(serviceType: string): number {
+    return this.clinicConfig.getDuration(serviceType);
   }
 }

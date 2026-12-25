@@ -8,9 +8,12 @@ import {
   Logger,
   Get,
   Param,
+  Headers,
+  Body,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Response } from 'express';
+import { randomUUID } from 'crypto';
 import { AgentService } from '../agent/agent.service';
 import { VoiceService } from './voice.service';
 
@@ -23,39 +26,55 @@ export class VoiceController {
     private voice: VoiceService,
   ) {}
 
-  @Post('chat') // Endpoint: POST /api/v1/voice/chat
-  @UseInterceptors(FileInterceptor('audio')) // Expects form-data field "audio"
+  @Post('chat')
+  @UseInterceptors(
+    FileInterceptor('audio', {
+      limits: { fileSize: 10 * 1024 * 1024 },
+    }),
+  )
   async handleVoiceChat(
     @UploadedFile() file: Express.Multer.File,
     @Res() res: Response,
+    @Headers('x-session-id') sessionHeader?: string,
+    @Body('userId') bodyUserId?: string,
   ) {
     if (!file) return res.status(HttpStatus.BAD_REQUEST).send('No audio file');
 
-    try {
-      // 1. STT: Convert Audio -> Text (Whisper)
-      const userText = await this.voice.transcribeBuffer(file.buffer);
-      this.logger.log(`🗣️ User said: "${userText}"`);
+    const sessionId =
+      sessionHeader?.trim() || bodyUserId?.trim() || `voice-${randomUUID()}`;
 
-      // 2. LLM: Process logic (Same brain as Text Chat)
-      // Use a dummy ID for web voice users, or pass a header
+    try {
+      const userText = await this.voice.transcribeBuffer(file.buffer);
+      this.logger.log({
+        event: 'VOICE_TRANSCRIBED',
+        charCount: userText.length,
+      });
+
       const aiResponse = await this.agent.handleMessage(
-        'voice-user',
+        sessionId,
         userText,
         'VOICE',
       );
-      this.logger.log(`🤖 Agent replied: "${aiResponse}"`);
+      this.logger.log({
+        event: 'VOICE_REPLIED',
+        charCount: aiResponse.length,
+      });
 
-      // 3. TTS: Convert Text -> Audio (OpenAI)
       const audioId = await this.voice.generateAudio(aiResponse);
 
-      // 4. Return JSON
       return res.json({
+        sessionId,
         text: aiResponse,
         audioUrl: `/api/v1/voice/audio/${audioId}`,
       });
     } catch (e) {
-      this.logger.error(e);
-      return res.status(500).send(e.message);
+      this.logger.error({
+        event: 'VOICE_CHAT_FAILED',
+        error: (e as Error).message,
+      });
+      return res
+        .status(HttpStatus.INTERNAL_SERVER_ERROR)
+        .json({ status: 'error', message: 'Unable to process voice request.' });
     }
   }
 

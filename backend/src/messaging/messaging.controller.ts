@@ -7,7 +7,9 @@ import {
   Logger,
   UsePipes,
   ValidationPipe,
-  //   UseGuards,
+  Headers,
+  Req,
+  UnauthorizedException,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -23,7 +25,8 @@ import {
   Length,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
-// import { ThrottlerGuard } from '@nestjs/throttler'; // Rate limiting
+import { ConfigService } from '@nestjs/config';
+import { Request } from 'express';
 import { AgentService } from '../agent/agent.service';
 
 export class IncomingMessageDto {
@@ -33,7 +36,8 @@ export class IncomingMessageDto {
   })
   @IsString()
   @IsNotEmpty()
-  @Transform(({ value }) => value?.trim()) // Auto-trim whitespace
+  @Length(1, 128)
+  @Transform(({ value }) => value?.trim())
   userId: string;
 
   @ApiProperty({
@@ -42,7 +46,7 @@ export class IncomingMessageDto {
   })
   @IsString()
   @IsNotEmpty()
-  @Length(1, 1000, { message: 'Message must be between 1 and 1000 characters' }) // Prevent massive payloads
+  @Length(1, 1000, { message: 'Message must be between 1 and 1000 characters' })
   @Transform(({ value }) => value?.trim())
   message: string;
 
@@ -72,8 +76,14 @@ class ChatResponseDto {
 @Controller('messaging')
 export class MessagingController {
   private readonly logger = new Logger(MessagingController.name);
+  private readonly rateWindowMs = 60_000;
+  private readonly maxReqPerWindow = 30;
+  private readonly requestCounts = new Map<string, number[]>();
 
-  constructor(private readonly agentService: AgentService) {}
+  constructor(
+    private readonly agentService: AgentService,
+    private readonly config: ConfigService,
+  ) {}
 
   @Post('chat')
   @ApiOperation({ summary: 'Process a message via the AI Agent' })
@@ -83,15 +93,34 @@ export class MessagingController {
     type: ChatResponseDto,
   })
   @ApiResponse({ status: 400, description: 'Invalid input data' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
   @ApiResponse({ status: 500, description: 'Internal AI processing failed' })
   @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
   async handleMessage(
     @Body() payload: IncomingMessageDto,
+    @Req() req: Request,
+    @Headers('x-api-key') apiKey?: string,
   ): Promise<ChatResponseDto> {
+    const expectedKey = this.config.get<string>('API_KEY')?.trim();
+    if (expectedKey && apiKey !== expectedKey) {
+      throw new UnauthorizedException('Invalid API key');
+    }
+
+    const rateKey = `${req.ip || 'unknown'}:${payload.userId}`;
+    if (!this.allowRequest(rateKey)) {
+      throw new HttpException(
+        { status: 'error', message: 'Rate limit exceeded. Please wait a minute.' },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
     const startTime = Date.now();
-    this.logger.log(
-      `Incoming message from User: ${payload.userId} via ${payload.channel || 'WEB'}`,
-    );
+    this.logger.log({
+      event: 'HTTP_MESSAGE_RECEIVED',
+      channel: payload.channel || 'WEB',
+      charCount: payload.message.length,
+    });
 
     try {
       const response = await this.agentService.handleMessage(
@@ -100,8 +129,10 @@ export class MessagingController {
         payload.channel || 'WEB',
       );
 
-      const duration = Date.now() - startTime;
-      this.logger.log(`Request processed successfully in ${duration}ms`);
+      this.logger.log({
+        event: 'HTTP_MESSAGE_PROCESSED',
+        duration_ms: Date.now() - startTime,
+      });
 
       return {
         status: 'success',
@@ -109,20 +140,33 @@ export class MessagingController {
         timestamp: new Date().toISOString(),
       };
     } catch (error) {
-      this.logger.error(
-        `Failed to process message for User: ${payload.userId}`,
-        error.stack,
-      );
+      this.logger.error({
+        event: 'HTTP_MESSAGE_FAILED',
+        error: (error as Error).message,
+      });
 
       throw new HttpException(
         {
           status: 'error',
           message:
             'Unable to process your request at this time. Please try again later.',
-          error: error.message,
         },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
+  }
+
+  private allowRequest(key: string): boolean {
+    const now = Date.now();
+    const recent = (this.requestCounts.get(key) || []).filter(
+      (ts) => now - ts < this.rateWindowMs,
+    );
+    if (recent.length >= this.maxReqPerWindow) {
+      this.requestCounts.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    this.requestCounts.set(key, recent);
+    return true;
   }
 }
